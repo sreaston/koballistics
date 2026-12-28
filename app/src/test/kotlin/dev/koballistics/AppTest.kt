@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -55,6 +56,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -107,7 +109,10 @@ class AppTest {
         file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun waitForTiles(tiles: Tiles) = compose.waitUntil(10_000) { tiles.arrivals >= 12 }
+    private fun waitForTiles(tiles: Tiles) = compose.waitUntil(10_000) {
+        shadowOf(Looper.getMainLooper()).idle() // Robolectric only runs the main thread when told to.
+        tiles.arrivals >= 12
+    }
 
     @Test fun `map shows the landing point`() {
         val tiles = Tiles(::fakeTile)

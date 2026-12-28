@@ -10,7 +10,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -38,13 +37,13 @@ class Tiles(
 
     operator fun get(tile: Tile): ImageBitmap? = held[tile]
 
-    /** Fetches whichever of [wanted] are missing, trying again until all have arrived. */
-    suspend fun load(wanted: List<Tile>) = coroutineScope {
+    /** Fetches whichever of [wanted] are missing, trying again until all have arrived. Counts them on the main thread. */
+    suspend fun load(wanted: List<Tile>) = withContext(Dispatchers.Main.immediate) {
         wanted.forEach { tile ->
             launch {
                 while (held[tile] == null) {
                     val picture = turns.withPermit { if (held[tile] != null) null else picture(tile) }
-                    if (picture == null) delay(RETRY_MS) else synchronized(turns) { arrivals++ }
+                    if (picture == null) delay(RETRY_MS) else arrivals++
                 }
             }
         }
