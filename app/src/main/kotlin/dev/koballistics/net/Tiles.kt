@@ -1,5 +1,6 @@
 package dev.koballistics.net
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -20,15 +21,22 @@ data class Tile(val zoom: Int, val x: Int, val y: Int) {
     val parent get() = Tile(zoom - 1, x shr 1, y shr 1)
 }
 
-/** Map pictures from OpenStreetMap: kept in memory here, and on disk by [Http]. */
+/**
+ * Map pictures, held in memory. By default they are OpenStreetMap's, which [Http] also keeps on disk.
+ *
+ * @param held how many to hold.
+ * @param compact holds them in fewer colours, for half the memory.
+ */
 class Tiles(
+    held: Int = 80,
+    private val compact: Boolean = false,
     private val fetch: (Tile) -> ByteArray = {
         Http.get("https://tile.openstreetmap.org/${it.zoom}/${it.x}/${it.y}.png", staleOk = true)
     },
 ) {
-    private val held = LruCache<Tile, ImageBitmap>(80)
+    private val held = LruCache<Tile, ImageBitmap>(held)
 
-    // OpenStreetMap's servers are shared, and ask apps to go easy.
+    // These servers are shared, and OpenStreetMap's ask apps to go easy.
     private val turns = Semaphore(2)
 
     /** Read while drawing, so that the map is drawn again as tiles arrive. */
@@ -52,8 +60,11 @@ class Tiles(
     private suspend fun picture(tile: Tile): ImageBitmap? = withContext(Dispatchers.IO + NonCancellable) {
         try {
             val bytes = fetch(tile)
+            val options = BitmapFactory.Options().apply {
+                if (compact) inPreferredConfig = Bitmap.Config.RGB_565
+            }
             // Not cancelled partway, so the download is not wasted if the map has moved on meanwhile.
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()?.also { held.put(tile, it) }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()?.also { held.put(tile, it) }
         } catch (_: IOException) {
             null
         }
@@ -61,7 +72,7 @@ class Tiles(
 
     companion object {
         /** The closest zoom OpenStreetMap draws. */
-        const val MAX_ZOOM = 19
+        const val STREET_ZOOM = 19
         private const val RETRY_MS = 15_000L
     }
 }

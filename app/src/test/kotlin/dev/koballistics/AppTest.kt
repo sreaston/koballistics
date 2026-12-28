@@ -9,6 +9,7 @@ import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -25,17 +26,26 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.geometry.Offset
 import androidx.test.core.app.ApplicationProvider
 import dev.koballistics.core.Aim
+import dev.koballistics.core.Air
+import dev.koballistics.core.Calibration
 import dev.koballistics.core.LatLon
+import dev.koballistics.core.MapPoint
 import dev.koballistics.core.Wind
 import dev.koballistics.core.toMap
+import dev.koballistics.core.worldWidthM
+import dev.koballistics.data.Area
+import dev.koballistics.data.Field
+import dev.koballistics.data.MapStyle
 import dev.koballistics.data.Mount
 import dev.koballistics.data.Preset
 import dev.koballistics.data.STARTER_PRESETS
 import dev.koballistics.data.Settings
 import dev.koballistics.data.Store
+import dev.koballistics.data.TestShot
+import dev.koballistics.data.presetsFromJson
+import dev.koballistics.net.Maps
 import dev.koballistics.net.Tile
 import dev.koballistics.net.Tiles
 import dev.koballistics.net.WindReport
@@ -44,10 +54,13 @@ import dev.koballistics.sensors.LocationAccess
 import dev.koballistics.ui.Actions
 import dev.koballistics.ui.KoballisticsApp
 import dev.koballistics.ui.KoballisticsTheme
+import dev.koballistics.ui.TiltMemory
+import dev.koballistics.ui.parsePlace
 import dev.koballistics.ui.tilesIn
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
+import kotlin.math.abs
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -72,14 +85,20 @@ class AppTest {
     )
     private val actions = Actions(
         setSettings = { state = solved(state.copy(settings = it)) },
-        savePreset = { p -> state = solved(state.copy(presets = state.presets.filter { it.id != p.id } + p)) },
+        savePreset = { p ->
+            val all = state.presets
+            val new = p.calibrated()
+            state = solved(state.copy(presets = if (all.any { it.id == p.id }) all.map { if (it.id == p.id) new else it } else all + new))
+        },
+        saveField = { f -> state = state.copy(fields = FieldsState(listOf(FieldState(f, 3, 14)), downloading = f.id)) },
+        deleteField = { state = state.copy(fields = FieldsState()) },
         deletePreset = { p -> state = solved(state.copy(presets = state.presets - p)) },
     )
 
     private fun solved(s: UiState) = s.copy(solution = solve(s.aim, s.preset, s.settings, s.wind))
 
-    private fun show(tiles: Tiles = Tiles(::fakeTile), actions: Actions = this.actions) = compose.setContent {
-        KoballisticsTheme(state.settings.daylight) { KoballisticsApp(state, tiles, actions) }
+    private fun show(tiles: Tiles = Tiles(fetch = ::fakeTile), actions: Actions = this.actions) = compose.setContent {
+        KoballisticsTheme(state.settings.daylight) { KoballisticsApp(state, Maps(tiles, Tiles(fetch = ::fakeTile), Tiles(fetch = ::fakeTile)), actions) }
     }
 
     /** Colours borrowed from OpenStreetMap's style, to judge the recolouring by. */
@@ -115,7 +134,7 @@ class AppTest {
     }
 
     @Test fun `map shows the landing point`() {
-        val tiles = Tiles(::fakeTile)
+        val tiles = Tiles(fetch = ::fakeTile)
         show(tiles)
         waitForTiles(tiles)
         picture("map")
@@ -124,7 +143,7 @@ class AppTest {
     }
 
     @Test fun `wind moves the landing point once switched on`() {
-        val tiles = Tiles(::fakeTile)
+        val tiles = Tiles(fetch = ::fakeTile)
         val report = WindReport(Wind(6.0, 315.0), 9.0, "KBFI", Instant.now().minusSeconds(720))
         state = solved(state.copy(wind = WindState(report), settings = Settings(daylight = true)))
         val calm = state.solution!!.flight.landing
@@ -135,7 +154,7 @@ class AppTest {
         compose.onNodeWithText("13 mph from NW, gusts 20  ·  KBFI, 12 min ago").assertIsDisplayed()
         picture("map-daylight-wind")
         state = state.copy(wind = WindState(problem = "could not reach the NWS"))
-        compose.onNodeWithText("Wind left out: could not reach the NWS.").assertIsDisplayed()
+        compose.onNodeWithText("Wind left out: could not reach the NWS. You can set it by hand in Settings.").assertIsDisplayed()
     }
 
     @Test fun `a preset can be picked`() {
@@ -189,6 +208,109 @@ class AppTest {
         compose.onNodeWithText("-3.2").assertIsDisplayed()
     }
 
+    @Test @Config(qualifiers = "w411dp-h1500dp-xhdpi")
+    fun `calibrating on the range changes the prediction`() {
+        // This rifle has more lift than the app supposes.
+        val truth = STARTER_PRESETS[1].copy(hop = 1.4)
+        val before = state.solution!!.flight.landing.distanceM
+        show()
+        compose.onNodeWithContentDescription("Choose a preset").performClick()
+        compose.onNodeWithText("Calibrate Rifle").performClick()
+        for ((i, pitch) in listOf(0.0, 5.0, 10.0).withIndex()) {
+            state = solved(state.copy(aim = Aim(pitch, 0.0)))
+            compose.waitForIdle()
+            Thread.sleep(1_300) // The mark is taken from the second before the tap.
+            compose.onNodeWithContentDescription("Mark a shot at this angle").performClick()
+            val feet = solve(Aim(pitch, 0.0), truth, Settings(), WindState())!!.flight.landing.distanceM / 0.3048
+            compose.onAllNodes(hasSetTextAction() and hasText("Landed (ft)"))[i].performScrollTo().performTextReplacement("%.1f".format(feet))
+        }
+        picture("calibrate")
+        val rifle = state.presets.first { it.name == "Rifle" }
+        assertEquals(listOf(0.0, 5.0, 10.0), rifle.tests.map { it.pitchDeg })
+        val aim = Aim(3.2, 43.0)
+        val real = solve(aim, truth, Settings(), WindState())!!.flight.landing.distanceM
+        val found = solve(aim, rifle, Settings(), WindState())!!.flight.landing.distanceM
+        assertEquals(real, found, 1.0)
+        assertTrue(abs(before - real) > 2)
+        // Taking one away leaves too few, and the others keep their numbers.
+        compose.onNodeWithContentDescription("Remove shot 1").performScrollTo().performClick()
+        assertNull(state.presets.first { it.name == "Rifle" }.calibration)
+        assertEquals(listOf(5.0, 10.0), state.presets.first { it.name == "Rifle" }.tests.map { it.pitchDeg })
+    }
+
+    @Test fun `changing the BB drops a calibration, and renaming does not`() {
+        val tests = listOf(0.0, 5.0, 10.0).map { TestShot(it, 50.0 + it, 1.5, Air()) }
+        val calibrated = STARTER_PRESETS[1].copy(tests = tests).calibrated()
+        state = solved(state.copy(presets = listOf(calibrated, STARTER_PRESETS[2])))
+        show()
+        fun edit(change: () -> Unit) {
+            compose.onNodeWithText("Rifle", substring = true).performScrollTo().performClick()
+            change()
+            compose.onNodeWithContentDescription("Save").performScrollTo().performClick()
+        }
+        compose.onNodeWithContentDescription("Settings").performClick()
+        edit { compose.onNode(hasSetTextAction() and hasText("Name")).performTextReplacement("Rifle II") }
+        assertEquals(calibrated.calibration, state.presets[0].calibration)
+        edit { compose.onNodeWithText("0.28").performScrollTo().performClick() }
+        assertNull(state.presets[0].calibration)
+        assertTrue(state.presets[0].tests.isEmpty())
+    }
+
+    @Test fun `a mark ignores the nudge of the tap`() {
+        val memory = TiltMemory()
+        assertNull(memory.before(0))
+        for (t in 0L..1000L step 20) memory.add(t, if (t < 800) 5.0 else 9.0)
+        assertEquals(5.0, memory.before(1000)!!, 0.0)
+        // Held perfectly still, there are no more readings, and the last one counts for ever longer.
+        assertEquals(9.0, memory.before(3000)!!, 0.0)
+    }
+
+    @Test fun `a field is framed, downloaded and deleted`() {
+        // As at home, indoors, with no fix.
+        state = solved(state.copy(fix = null))
+        show()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithContentDescription("Add field").performScrollTo().performClick()
+        compose.onNodeWithText("That is too much to download. Zoom in.").assertIsDisplayed()
+        compose.onNodeWithText("Go to latitude, longitude").performTextReplacement("40.05, -83.6")
+        compose.onNodeWithContentDescription("Go").performClick()
+        compose.onNodeWithContentDescription("Download").assertIsNotEnabled()
+        compose.onNodeWithText("Field name").performTextReplacement("Mossy Hollow")
+        picture("add-field")
+        compose.onNodeWithContentDescription("Download").performClick()
+        val field = state.fields.list.single().field
+        assertEquals(40.05, field.area.centre.toLatLon().lat, 1e-6)
+        // The box was some 640 m across.
+        assertEquals(640.0, field.area.half * 2 * LatLon(40.05, -83.6).worldWidthM(), 60.0)
+        assertEquals(MapStyle.Aerial, state.settings.mapStyle)
+        compose.onNodeWithText("Downloading: 3 of 14").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Show Mossy Hollow").performScrollTo().performClick()
+        compose.onNodeWithText("USGS, USDA, The National Map").assertIsDisplayed()
+        compose.onNodeWithText("Downloading Mossy Hollow: 3 of 14").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithContentDescription("Delete Mossy Hollow").performScrollTo().performClick()
+        assertTrue(state.fields.list.isEmpty())
+    }
+
+    @Test fun `wind can be set by hand`() {
+        val calm = state.solution!!.flight.landing
+        show()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("By hand").performScrollTo().performClick()
+        compose.onNodeWithText("Wind speed (mph)").performScrollTo().performTextReplacement("10")
+        compose.onNodeWithText("Coming from", substring = true).performScrollTo().performTextReplacement("315")
+        compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+        compose.onNodeWithText("10 mph from NW  ·  set by hand").assertIsDisplayed()
+        assertTrue(state.solution!!.flight.landing.distanceTo(calm) > 1)
+    }
+
+    @Test fun `places are read as people paste them`() {
+        assertEquals(LatLon(40.05, -83.6), parsePlace(" 40.05, -83.6 "))
+        assertEquals(LatLon(40.0, -83.0), parsePlace("40 -83"))
+        assertNull(parsePlace("95, 10"))
+        assertNull(parsePlace("Ohio"))
+    }
+
     @Test fun `first run asks for location`() {
         var asked = false
         state = UiState(presets = STARTER_PRESETS)
@@ -227,14 +349,23 @@ class AppTest {
 
     @Test fun `settings and presets survive a restart`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val settings = Settings(false, true, Mount.Back, 1.5, -2.5, true, 1.2, 25.0, 300.0, 1.1, 9)
-        val presets = listOf(Preset(9, "Ünïcode \"quoted\"", 111.1, 0.36, false, 1.25))
+        val settings = Settings(false, true, Mount.Back, 1.5, -2.5, true, true, 3.0, 45.0, MapStyle.Aerial, 1.2, 25.0, 300.0, 1.1, 9)
+        val tests = listOf(TestShot(5.0, 61.5, 1.5, Air(20.0, 100.0)), TestShot(0.0, null, 1.5, Air()))
+        val presets = listOf(Preset(9, "Ünïcode \"quoted\"", 111.1, 0.36, false, 1.25, tests, Calibration(1.2, 0.9, 1.5)))
+        val fields = listOf(Field(3, "Mossy Hollow", Area(MapPoint(0.25, 0.5), 0.001)))
         Store(app).run {
             assertEquals(STARTER_PRESETS, loadPresets())
             save(settings)
             save(presets)
+            saveFields(fields)
         }
         assertEquals(settings, Store(app).loadSettings())
         assertEquals(presets, Store(app).loadPresets())
+        assertEquals(fields, Store(app).loadFields())
+    }
+
+    @Test fun `presets from the first version still load`() {
+        val old = """[{"id":2,"name":"Rifle","speed_mps":106.68,"bb_g":0.25,"chrono_bb":true,"hop":1}]"""
+        assertEquals(Preset(2, "Rifle", 106.68, 0.25), presetsFromJson(old).single())
     }
 }

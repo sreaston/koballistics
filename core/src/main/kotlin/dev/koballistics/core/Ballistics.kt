@@ -22,8 +22,12 @@ data class Air(val temperatureC: Double = 15.0, val altitudeM: Double = 0.0) {
     val viscosityPaS = 1.716e-5 * (kelvin / 273.15).pow(1.5) * (273.15 + 110.4) / (kelvin + 110.4)
 }
 
-/** Steady wind as weather stations report it: 10 m up, and named for where it comes from. */
-data class Wind(val speedMps: Double, val fromDeg: Double)
+/**
+ * Steady wind, named for where it comes from.
+ *
+ * @param heightM where it was measured: weather stations do so 10 m up.
+ */
+data class Wind(val speedMps: Double, val fromDeg: Double, val heightM: Double = 10.0)
 
 /**
  * @param hop lift from backspin as the BB leaves the barrel, as a share of its weight. At 1 it hangs
@@ -65,6 +69,7 @@ class Ballistics(private val air: Air = Air(), private val dragFactor: Double = 
     // The wind blows towards the opposite of where it comes from.
     private val windEast = -(wind?.speedMps ?: 0.0) * sin(radians(wind?.fromDeg ?: 0.0))
     private val windNorth = -(wind?.speedMps ?: 0.0) * cos(radians(wind?.fromDeg ?: 0.0))
+    private val windHeightM = wind?.heightM ?: 10.0
 
     fun fly(shot: Shot): Flight {
         require(shot.bbMassGrams > 0 && shot.speedMps > 0) { "BB mass and speed must be positive" }
@@ -133,8 +138,8 @@ class Ballistics(private val air: Air = Air(), private val dragFactor: Double = 
         return Solution(flight, radius.coerceAtLeast(1.0))
     }
 
-    /** Share of the 10 m wind felt at [heightM], by the usual one-seventh power law for open ground. */
-    private fun windAt(heightM: Double) = (heightM.coerceAtLeast(0.0) / 10).pow(1.0 / 7)
+    /** Share of the measured wind felt at [heightM], by the usual one-seventh power law for open ground. */
+    private fun windAt(heightM: Double) = (heightM.coerceAtLeast(0.0) / windHeightM).pow(1.0 / 7)
 
     private class State(
         val x: Double, val y: Double, val z: Double, val vx: Double, val vy: Double, val vz: Double,

@@ -45,6 +45,9 @@ class MainActivity : ComponentActivity() {
             setSettings = model::setSettings,
             savePreset = model::savePreset,
             deletePreset = model::deletePreset,
+            saveField = model::saveField,
+            stopDownload = model::stopDownload,
+            deleteField = model::deleteField,
         )
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
@@ -55,7 +58,7 @@ class MainActivity : ComponentActivity() {
                 val bars = if (daylight) SystemBarStyle.light(clear, clear) else SystemBarStyle.dark(clear)
                 enableEdgeToEdge(bars, bars)
             }
-            KoballisticsTheme(daylight) { KoballisticsApp(state, model.tiles, actions) }
+            KoballisticsTheme(daylight) { KoballisticsApp(state, model.maps, actions) }
         }
     }
 

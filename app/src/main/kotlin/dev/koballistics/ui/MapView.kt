@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.FilterQuality
@@ -42,6 +44,10 @@ import dev.koballistics.core.MapPoint
 import dev.koballistics.core.Solution
 import dev.koballistics.core.toMap
 import dev.koballistics.core.worldWidthM
+import dev.koballistics.data.Area
+import dev.koballistics.data.MapStyle
+import dev.koballistics.net.AerialLayer
+import dev.koballistics.net.Maps
 import dev.koballistics.net.Tile
 import dev.koballistics.net.Tiles
 import kotlin.math.PI
@@ -74,8 +80,30 @@ class MapCamera(zoom: Double = 18.0, centre: MapPoint? = null) {
         centre = MapPoint(point.x.mod(1.0), point.y.coerceIn(0.0, 1.0))
     }
 
+    /** The shorter side of the map on screen, in dp. */
+    var viewDp by mutableDoubleStateOf(0.0)
+
+    /** The square in the middle of the map, as drawn by [MapView] when framing; null when not yet on screen. */
+    val framed: Area?
+        get() = centre?.takeIf { viewDp > 0 }?.let { Area(it, viewDp * FRAME_SHARE / 2 / (TILE_DP * 2.0.pow(zoom))) }
+
+    /** Lets go of the shooter, to look for a field near [place] or, failing that, across the whole country. */
+    fun startFraming(place: LatLon?) = lookAt((place ?: LatLon(39.0, -96.0)).toMap(), if (place != null) 15.5 else 4.0)
+
+    fun lookAt(point: MapPoint, zoom: Double) {
+        moveTo(point)
+        this.zoom = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    fun show(area: Area) = lookAt(area.centre, log2(FRAME_SHARE * 400 / 2 / TILE_DP / area.half))
+
     companion object {
-        const val MIN_ZOOM = 12.0
+        /** How much of the map's shorter side the frame takes up. */
+        const val FRAME_SHARE = 0.85
+
+        /** Tiles are drawn this wide, so that names on the map stay a readable size. */
+        const val TILE_DP = 256.0
+        const val MIN_ZOOM = 3.0
         const val MAX_ZOOM = 21.0
         val Saver = listSaver<MapCamera, Double>(
             { listOfNotNull(it.zoom, it.centre?.x, it.centre?.y) },
@@ -84,30 +112,46 @@ class MapCamera(zoom: Double = 18.0, centre: MapPoint? = null) {
     }
 }
 
-/** The map, north up, with the shooter, the line of flight and the circle where the BB should land. */
+/**
+ * The map, north up, with the shooter, the line of flight and the circle where the BB should land.
+ *
+ * @param me null while unknown, when [camera] must have a centre of its own.
+ * @param framing draws the box that [MapCamera.framed] tells of.
+ */
 @Composable
 fun MapView(
-    me: LatLon, aim: Aim?, solution: Solution?, camera: MapCamera, tiles: Tiles, description: String,
-    modifier: Modifier = Modifier,
+    me: LatLon?, aim: Aim?, solution: Solution?, camera: MapCamera, maps: Maps, style: MapStyle, description: String,
+    modifier: Modifier = Modifier, framing: Boolean = false,
 ) {
     val colours = MaterialTheme.colorScheme
     val filter = remember(colours) { mapFilter(colours) }
     val density = LocalDensity.current
     var size by remember { mutableStateOf(IntSize.Zero) }
 
-    val here = me.toMap()
-    val centre = camera.centre ?: here
-    // Tiles are drawn 256 dp wide, so that names on the map stay a readable size.
-    val worldPx = with(density) { 256.dp.toPx() } * 2.0.pow(camera.zoom)
-    val tileZoom = camera.zoom.roundToInt().coerceAtMost(Tiles.MAX_ZOOM)
-    val visible = tilesIn(size, centre, worldPx, tileZoom)
-    LaunchedEffect(visible) { tiles.load(visible) }
+    val here = me?.toMap()
+    val centre = camera.centre ?: here ?: return
+    val worldPx = with(density) { MapCamera.TILE_DP.dp.toPx() } * 2.0.pow(camera.zoom)
+    fun layer(tiles: Tiles, zoom: Int, filter: ColorFilter?) = Layer(tiles, tilesIn(size, centre, worldPx, zoom), filter)
+    val zoom = camera.zoom.roundToInt()
+    val layers = when (style) {
+        MapStyle.Street -> listOf(layer(maps.street, zoom.coerceAtMost(Tiles.STREET_ZOOM), filter))
+        // Photographs keep their own colours: green and brown are what tell woods from fields.
+        MapStyle.Aerial -> listOfNotNull(
+            layer(maps.base, zoom.coerceAtMost(AerialLayer.ZOOM), null),
+            // Only from close up: a wide view would need thousands.
+            if (camera.zoom >= AerialLayer.ZOOM) layer(maps.detail, AerialLayer.ZOOM, null) else null,
+        )
+    }
+    layers.forEach { key(it.tiles) { LaunchedEffect(it.visible) { it.tiles.load(it.visible) } } }
 
     val latestHere by rememberUpdatedState(here)
     Canvas(
         modifier
             .clipToBounds()
-            .onSizeChanged { size = it }
+            .onSizeChanged {
+                size = it
+                camera.viewDp = with(density) { minOf(it.width, it.height).toDp().value.toDouble() }
+            }
             .semantics { contentDescription = description }
             .pointerInput(camera) {
                 awaitEachGesture {
@@ -117,15 +161,15 @@ fun MapView(
                         val event = awaitPointerEvent()
                         val fingers = event.changes.count { it.pressed }
                         val pan = event.calculatePan()
-                        val before = 256.dp.toPx() * 2.0.pow(camera.zoom)
+                        val before = MapCamera.TILE_DP.dp.toPx() * 2.0.pow(camera.zoom)
                         val grip = event.calculateCentroid(useCurrent = false)
                         if (fingers > 1) camera.zoomBy(log2(event.calculateZoom().toDouble()))
                         slid += pan
                         val free = camera.centre != null
                         // A pinch keeps following the shooter; one finger pulls the map away.
                         if (free || (fingers == 1 && slid.getDistance() > viewConfiguration.touchSlop)) {
-                            val from = camera.centre ?: latestHere
-                            val after = 256.dp.toPx() * 2.0.pow(camera.zoom)
+                            val from = camera.centre ?: latestHere ?: continue
+                            val after = MapCamera.TILE_DP.dp.toPx() * 2.0.pow(camera.zoom)
                             // Keep whatever is under the fingers under them.
                             val arm = if (fingers > 1) grip - Offset(this.size.width / 2f, this.size.height / 2f) else Offset.Zero
                             camera.moveTo(
@@ -143,14 +187,23 @@ fun MapView(
         fun onScreen(p: MapPoint) = Offset(
             (center.x + (p.x - centre.x) * worldPx).toFloat(), (center.y + (p.y - centre.y) * worldPx).toFloat(),
         )
-        tiles.arrivals // Draw again as each tile arrives.
-        for (tile in visible) {
-            val span = 2.0.pow(tile.zoom)
-            val corner = onScreen(MapPoint(tile.x / span, tile.y / span))
-            val far = onScreen(MapPoint((tile.x + 1) / span, (tile.y + 1) / span))
-            drawTile(tiles, tile, corner, far, filter)
+        for (layer in layers) {
+            layer.tiles.arrivals // Draw again as each tile arrives.
+            for (tile in layer.visible) {
+                val span = 2.0.pow(tile.zoom)
+                val corner = onScreen(MapPoint(tile.x / span, tile.y / span))
+                val far = onScreen(MapPoint((tile.x + 1) / span, (tile.y + 1) / span))
+                drawTile(layer.tiles, tile, corner, far, layer.filter)
+            }
         }
 
+        if (framing) {
+            val side = (this.size.minDimension * MapCamera.FRAME_SHARE).toFloat()
+            val corner = Offset(center.x - side / 2, center.y - side / 2)
+            drawRect(colours.background, corner, Size(side, side), style = Stroke(6.dp.toPx()))
+            drawRect(colours.primary, corner, Size(side, side), style = Stroke(2.dp.toPx()))
+        }
+        if (me == null || here == null) return@Canvas
         val pixelsPerMetre = worldPx / me.worldWidthM()
         val mine = onScreen(here)
         if (solution != null) {
@@ -174,6 +227,8 @@ fun MapView(
     }
 }
 
+private class Layer(val tiles: Tiles, val visible: List<Tile>, val filter: ColorFilter?)
+
 /** An arrowhead along the barrel, or a dot while the heading is unknown. */
 private fun DrawScope.drawShooter(at: Offset, aim: Aim?, colours: ColorScheme) {
     if (aim == null) {
@@ -196,7 +251,7 @@ private fun DrawScope.drawShooter(at: Offset, aim: Aim?, colours: ColorScheme) {
 }
 
 /** Draws [tile], or while it is on its way, that part of the nearest larger one already held. */
-private fun DrawScope.drawTile(tiles: Tiles, tile: Tile, corner: Offset, far: Offset, filter: ColorFilter) {
+private fun DrawScope.drawTile(tiles: Tiles, tile: Tile, corner: Offset, far: Offset, filter: ColorFilter?) {
     var from = tile
     var parts = 1
     var image = tiles[from]

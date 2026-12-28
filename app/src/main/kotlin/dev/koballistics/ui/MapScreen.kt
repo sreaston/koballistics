@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DropdownMenu
@@ -33,12 +34,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.BorderStroke
+import dev.koballistics.FieldsState
 import dev.koballistics.UiState
 import dev.koballistics.WindState
 import dev.koballistics.core.compassPoint
+import dev.koballistics.core.toMap
+import dev.koballistics.data.Field
+import dev.koballistics.data.MapStyle
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
-import dev.koballistics.net.Tiles
+import dev.koballistics.net.Maps
 import dev.koballistics.sensors.LocationAccess
 import java.time.Duration
 import java.time.Instant
@@ -47,7 +52,8 @@ import kotlin.math.roundToInt
 
 @Composable
 fun MapScreen(
-    state: UiState, camera: MapCamera, tiles: Tiles, actions: Actions, addPreset: () -> Unit, openSettings: () -> Unit,
+    state: UiState, camera: MapCamera, maps: Maps, actions: Actions, addPreset: () -> Unit, calibrate: () -> Unit,
+    openSettings: () -> Unit,
 ) = Column(Modifier.fillMaxSize()) {
     val settings = state.settings
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)) {
@@ -61,31 +67,73 @@ fun MapScreen(
         }
         Note(aimText(state))
         if (settings.useWind) WindLine(state.wind, settings)
+        DownloadLine(state.fields)
         warning(state)?.let { Note(it, MaterialTheme.colorScheme.error) }
     }
     Dashes()
     Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
         val fix = state.fix
-        if (fix == null) {
+        if (fix == null && camera.centre == null) {
             Lost(state.access, actions.allowLocation)
         } else {
-            MapView(fix.place, state.aim, state.solution, camera, tiles, "Map. ${landingText(state)}", Modifier.fillMaxSize())
-            Column(Modifier.align(Alignment.CenterEnd).padding(8.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
-                val button = Modifier.background(MaterialTheme.colorScheme.background)
-                TermButton("+", { camera.zoomBy(0.5) }, button, description = "Zoom in")
-                TermButton("-", { camera.zoomBy(-0.5) }, button, description = "Zoom out")
-                if (camera.centre != null) TermButton("Me", camera::follow, button, description = "Follow me")
-            }
-            Text(
-                "© OpenStreetMap contributors",
-                Modifier.align(Alignment.BottomEnd).background(MaterialTheme.colorScheme.background).padding(horizontal = 4.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            MapView(
+                fix?.place, state.aim, state.solution, camera, maps, settings.mapStyle, "Map. ${landingText(state)}",
+                Modifier.fillMaxSize(),
             )
+            val aerial = settings.mapStyle == MapStyle.Aerial
+            TermButton(
+                if (aerial) "Street" else "Aerial",
+                { actions.setSettings(settings.copy(mapStyle = if (aerial) MapStyle.Street else MapStyle.Aerial)) },
+                Modifier.align(Alignment.TopEnd).padding(8.dp).background(MaterialTheme.colorScheme.background),
+                description = if (aerial) "Show the street map" else "Show the aerial map",
+            )
+            ZoomButtons(camera, Modifier.align(Alignment.CenterEnd)) {
+                if (camera.centre != null) TermButton("Me", camera::follow, it, description = "Follow me")
+            }
+            Credit(settings.mapStyle, Modifier.align(Alignment.BottomEnd))
         }
     }
     Dashes()
-    PresetPicker(state, { actions.setSettings(settings.copy(selectedPreset = it.id)) }, addPreset)
+    PresetPicker(state, { actions.setSettings(settings.copy(selectedPreset = it.id)) }, addPreset, calibrate)
+}
+
+/** The map with a box on it, for choosing a field to keep for use without a signal. */
+@Composable
+fun FrameScreen(state: UiState, camera: MapCamera, maps: Maps, download: (Field) -> Unit, cancel: () -> Unit) =
+    Column(Modifier.fillMaxSize().imePadding()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            MapView(
+                state.fix?.place, null, null, camera, maps, MapStyle.Aerial, "Map with a box in the middle",
+                Modifier.fillMaxSize(), framing = true,
+            )
+            ZoomButtons(camera, Modifier.align(Alignment.CenterEnd))
+            Credit(MapStyle.Aerial, Modifier.align(Alignment.BottomEnd))
+        }
+        Dashes()
+        FieldBar(camera.framed, { camera.lookAt(it.toMap(), 16.0) }, download, cancel)
+    }
+
+@Composable
+private fun ZoomButtons(camera: MapCamera, modifier: Modifier, more: @Composable (Modifier) -> Unit = {}) =
+    Column(modifier.padding(8.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
+        val button = Modifier.background(MaterialTheme.colorScheme.background)
+        TermButton("+", { camera.zoomBy(0.5) }, button, description = "Zoom in")
+        TermButton("-", { camera.zoomBy(-0.5) }, button, description = "Zoom out")
+        more(button)
+    }
+
+@Composable
+private fun Credit(style: MapStyle, modifier: Modifier) = Text(
+    if (style == MapStyle.Aerial) "USGS, USDA, The National Map" else "© OpenStreetMap contributors",
+    modifier.background(MaterialTheme.colorScheme.background).padding(horizontal = 4.dp),
+    style = MaterialTheme.typography.labelSmall,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+)
+
+@Composable
+private fun DownloadLine(fields: FieldsState) {
+    val field = fields.list.firstOrNull { it.field.id == fields.downloading } ?: return
+    Note("Downloading ${field.field.name}: ${field.saved} of ${field.total}", MaterialTheme.colorScheme.tertiary)
 }
 
 @Composable
@@ -122,9 +170,14 @@ private fun landingText(state: UiState): String {
 
 @Composable
 private fun WindLine(wind: WindState, settings: Settings) {
+    if (settings.windByHand) {
+        val hand = settings.handWind
+        val text = "${settings.windSpeed(hand.speedMps).fixed(0)} ${settings.windUnit} from ${compassPoint(hand.fromDeg)}  ·  set by hand"
+        return Note(text, MaterialTheme.colorScheme.tertiary)
+    }
     val report = wind.report
     if (report == null) {
-        val text = wind.problem?.let { "Wind left out: $it." } ?: "Asking the NWS about the wind…"
+        val text = wind.problem?.let { "Wind left out: $it. You can set it by hand in Settings." } ?: "Asking the NWS about the wind…"
         Note(text, if (wind.problem == null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
         return
     }
@@ -169,7 +222,7 @@ private fun Lost(access: LocationAccess, allow: () -> Unit) = Column(
 
 /** The preset in use, and a menu of the rest that opens upwards from the foot of the screen. */
 @Composable
-private fun PresetPicker(state: UiState, select: (Preset) -> Unit, add: () -> Unit) = BoxWithConstraints(
+private fun PresetPicker(state: UiState, select: (Preset) -> Unit, add: () -> Unit, calibrate: () -> Unit) = BoxWithConstraints(
     Modifier.fillMaxWidth().padding(8.dp),
 ) {
     var open by remember { mutableStateOf(false) }
@@ -227,9 +280,17 @@ private fun PresetPicker(state: UiState, select: (Preset) -> Unit, add: () -> Un
             },
             colors = MenuDefaults.itemColors(textColor = colours.primary),
         )
+        if (current != null) DropdownMenuItem(
+            { Text("Calibrate ${current.name}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            {
+                open = false
+                calibrate()
+            },
+            colors = MenuDefaults.itemColors(textColor = colours.primary),
+        )
     }
 }
 
 fun Preset.summary(settings: Settings) =
     "${settings.velocity(speedMps).fixed(0)} ${settings.velocityUnit}" +
-        (if (measuredWithChronoBb) " on 0.20 g" else "") + "  ·  firing ${bbMassGrams.fixed(2)} g"
+        (if (measuredWithChronoBb) " on 0.20 g" else "") + "  ·  firing ${bbMassGrams.fixed(2)} g" + if (calibration != null) "  ·  calibrated" else ""
