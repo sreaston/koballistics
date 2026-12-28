@@ -1,0 +1,6 @@
+<resources>
+    <color name="cave">#100D08</color>
+    <style name="Theme.Koballistics" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/cave</item>
+    </style>
+</resources>

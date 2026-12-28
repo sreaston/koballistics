@@ -1,0 +1,229 @@
+package dev.koballistics
+
+import android.app.Application
+import android.hardware.GeomagneticField
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import dev.koballistics.core.Aim
+import dev.koballistics.core.Ballistics
+import dev.koballistics.core.LatLon
+import dev.koballistics.core.Shot
+import dev.koballistics.core.Solution
+import dev.koballistics.core.wrapHeading
+import dev.koballistics.data.Mount
+import dev.koballistics.data.Preset
+import dev.koballistics.data.Settings
+import dev.koballistics.data.Store
+import dev.koballistics.net.Http
+import dev.koballistics.net.HttpError
+import dev.koballistics.net.Tiles
+import dev.koballistics.net.Weather
+import dev.koballistics.net.WindReport
+import dev.koballistics.sensors.Attitude
+import dev.koballistics.sensors.Fix
+import dev.koballistics.sensors.LocationAccess
+import dev.koballistics.sensors.attitudes
+import dev.koballistics.sensors.fixes
+import java.io.IOException
+import kotlin.math.abs
+import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+
+/** @param problem why there is no fresh report, in words for the user. */
+data class WindState(val report: WindReport? = null, val problem: String? = null)
+
+data class UiState(
+    val settings: Settings = Settings(),
+    val presets: List<Preset> = emptyList(),
+    val access: LocationAccess = LocationAccess.None,
+    val fix: Fix? = null,
+    val sensorsMissing: Boolean = false,
+    val compassPoor: Boolean = false,
+    val aim: Aim? = null,
+    val wind: WindState = WindState(),
+    val solution: Solution? = null,
+) {
+    val preset get() = presets.firstOrNull { it.id == settings.selectedPreset } ?: presets.firstOrNull()
+}
+
+/** Works out where [preset] would land, or null while the aim is unknown. */
+fun solve(aim: Aim?, preset: Preset?, settings: Settings, wind: WindState): Solution? {
+    if (aim == null || preset == null) return null
+    val shot = Shot(
+        preset.bbMassGrams, preset.firedSpeedMps, aim.pitchDeg, aim.headingDeg, preset.hop, settings.muzzleHeightM,
+    )
+    val blowing = wind.report?.wind.takeIf { settings.useWind }
+    return Ballistics(settings.air, settings.dragFactor, blowing).solve(shot)
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
+    private val store = Store(app)
+    private val weather = Weather()
+    private val settings = MutableStateFlow(store.loadSettings())
+    private val presets = MutableStateFlow(store.loadPresets())
+    private val access = MutableStateFlow(LocationAccess.of(app))
+
+    init {
+        Http.installCache(app)
+    }
+
+    val tiles = Tiles()
+
+    /** The last report, kept so that leaving the app for a moment does not lose it. */
+    private var heldWind: HeldWind? = null
+
+    private class HeldWind(val place: LatLon, val report: WindReport, val fetchedAt: Long)
+
+    // Shared by the state and the wind, so location is only asked for once.
+    private val fix: StateFlow<Fix?> = access
+        .flatMapLatest { if (it == LocationAccess.None) flowOf(null) else fixes(app, it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
+
+    private val wind: Flow<WindState> = settings.map { it.useWind }.distinctUntilChanged().flatMapLatest { wanted ->
+        if (!wanted) flowOf(WindState())
+        else fix.filterNotNull().map { it.place }.distinctUntilChanged(::near).flatMapLatest(::windAt)
+    }
+
+    private val steady = settings.map { it.mount }.distinctUntilChanged().flatMapLatest { steadied(app, it) }
+
+    private val aimed = combine(steady, settings, fix) { attitude, settings, fix ->
+        attitude?.copy(aim = attitude.aim?.corrected(settings, fix))
+    }
+
+    val state: StateFlow<UiState> = combine(
+        combine(settings, presets, access, ::Triple), fix, aimed, startingEmpty(wind),
+    ) { (settings, presets, access), fix, aimed, wind ->
+        UiState(settings, presets, access, fix, aimed?.missing == true, aimed?.poor == true, aimed?.aim, wind)
+    }
+        .conflate()
+        .map { it.copy(solution = solve(it.aim, it.preset, it.settings, it.wind)) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            viewModelScope, SharingStarted.WhileSubscribed(1_000),
+            UiState(settings.value, presets.value, access.value),
+        )
+
+    /** Call whenever permissions may have changed. */
+    fun checkAccess() {
+        access.value = LocationAccess.of(getApplication())
+    }
+
+    fun setSettings(new: Settings) {
+        settings.value = new
+        store.save(new)
+    }
+
+    /** Adds [preset], or replaces the one with its id. */
+    fun savePreset(preset: Preset) = changePresets { all ->
+        if (all.any { it.id == preset.id }) all.map { if (it.id == preset.id) preset else it } else all + preset
+    }
+
+    /** The last one stays, so that there is always something to shoot. */
+    fun deletePreset(preset: Preset) = changePresets { all ->
+        if (all.size > 1) all.filter { it.id != preset.id } else all
+    }
+
+    private fun changePresets(change: (List<Preset>) -> List<Preset>) {
+        presets.update(change)
+        store.save(presets.value)
+    }
+
+    private fun windAt(place: LatLon): Flow<WindState> = flow {
+        heldWind = heldWind?.takeIf { near(it.place, place) }
+        while (true) {
+            val held = heldWind
+            val age = held?.let { System.currentTimeMillis() - it.fetchedAt }
+            if (held != null && age!! in 0 until REFRESH_MS) {
+                emit(WindState(held.report))
+                delay(REFRESH_MS - age)
+                continue
+            }
+            emit(WindState(held?.report))
+            try {
+                val report = withContext(Dispatchers.IO) { weather.wind(place) }
+                heldWind = HeldWind(place, report, System.currentTimeMillis())
+            } catch (e: IOException) {
+                if (age != null && age > GIVE_UP_MS) heldWind = null
+                val problem = if ((e as? HttpError)?.code == 404) "the NWS does not cover this place" else "could not reach the NWS"
+                emit(WindState(heldWind?.report, problem))
+                delay(RETRY_MS)
+            }
+        }
+    }
+
+    private companion object {
+        const val REFRESH_MS = 10 * 60_000L
+        const val RETRY_MS = 60_000L
+        const val GIVE_UP_MS = 60 * 60_000L
+    }
+}
+
+private fun near(a: LatLon, b: LatLon) = abs(a.lat - b.lat) < 0.02 && abs(a.lon - b.lon) < 0.02
+
+/** So that the map does not wait on the weather. */
+private fun startingEmpty(wind: Flow<WindState>) = flow {
+    emit(WindState())
+    wind.collect { emit(it) }
+}
+
+private data class Steadied(val aim: Aim?, val poor: Boolean = false, val missing: Boolean = false)
+
+/** Where the barrel points by the sensors alone, with the tremble taken out. */
+private fun steadied(app: Application, mount: Mount): Flow<Steadied?> = flow {
+    emit(null)
+    var held: DoubleArray? = null
+    attitudes(app).collect { attitude ->
+        when (attitude) {
+            Attitude.Missing -> emit(Steadied(null, missing = true))
+            is Attitude.Known -> {
+                val barrel = barrelDirection(attitude.rotation, mount)
+                val steady = held?.let { old -> DoubleArray(3) { old[it] + (barrel[it] - old[it]) * EASE } } ?: barrel
+                held = steady
+                val length = sqrt(steady.sumOf { it * it }).coerceAtLeast(1e-6)
+                emit(Steadied(Aim.of(steady[0] / length, steady[1] / length, steady[2] / length), attitude.compassPoor))
+            }
+        }
+    }
+}
+
+/** How much of each new reading to take. They come some fifty times a second. */
+private const val EASE = 0.2
+
+/** East, north and up of the barrel, given which of the phone's axes lies along it. */
+internal fun barrelDirection(rotation: FloatArray, mount: Mount) = when (mount) {
+    // The phone's y axis runs out of its top edge, and its z axis out of the screen.
+    Mount.TopEdge -> doubleArrayOf(rotation[1].toDouble(), rotation[4].toDouble(), rotation[7].toDouble())
+    Mount.Back -> doubleArrayOf(-rotation[2].toDouble(), -rotation[5].toDouble(), -rotation[8].toDouble())
+}
+
+/** Applies the user's trim, and turns magnetic north into true north. */
+private fun Aim.corrected(settings: Settings, fix: Fix?): Aim {
+    val declination = fix?.let {
+        GeomagneticField(
+            it.place.lat.toFloat(), it.place.lon.toFloat(), it.altitudeM.toFloat(), System.currentTimeMillis(),
+        ).declination
+    } ?: 0f
+    return Aim(
+        (pitchDeg + settings.pitchTrimDeg).coerceIn(-90.0, 90.0),
+        wrapHeading(headingDeg + settings.headingTrimDeg + declination),
+    )
+}
