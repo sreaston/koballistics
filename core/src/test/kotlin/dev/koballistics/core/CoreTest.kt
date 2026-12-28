@@ -52,6 +52,12 @@ class CoreTest {
         assertEquals(calm, Ballistics(wind = Wind(0.0, 123.0)).fly(rifle).landing)
     }
 
+    @Test fun `wind measured low down counts for more`() {
+        val station = Ballistics(wind = Wind(5.0, 270.0)).fly(rifle).landing
+        val handheld = Ballistics(wind = Wind(5.0, 270.0, heightM = 2.0)).fly(rifle).landing
+        assertTrue(handheld.eastM > station.eastM * 1.1)
+    }
+
     @Test fun `every angle lands somewhere finite`() {
         for (pitch in -90..90) for (hop in listOf(0.0, 1.0, 2.0)) {
             val s = still.solve(rifle.copy(pitchDeg = pitch.toDouble(), hop = hop))

@@ -10,26 +10,36 @@ import dev.koballistics.core.LatLon
 import dev.koballistics.core.Shot
 import dev.koballistics.core.Solution
 import dev.koballistics.core.wrapHeading
+import dev.koballistics.data.Field
 import dev.koballistics.data.Mount
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
 import dev.koballistics.data.Store
+import dev.koballistics.net.Aerial
+import dev.koballistics.net.AerialPicture
 import dev.koballistics.net.Http
 import dev.koballistics.net.HttpError
-import dev.koballistics.net.Tiles
+import dev.koballistics.net.Maps
 import dev.koballistics.net.Weather
 import dev.koballistics.net.WindReport
+import dev.koballistics.net.pictures
 import dev.koballistics.sensors.Attitude
 import dev.koballistics.sensors.Fix
 import dev.koballistics.sensors.LocationAccess
 import dev.koballistics.sensors.attitudes
 import dev.koballistics.sensors.fixes
+import java.io.File
 import java.io.IOException
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,14 +55,29 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** @param problem why there is no fresh report, in words for the user. */
 data class WindState(val report: WindReport? = null, val problem: String? = null)
 
+/** @param saved how many of its [total] pictures are on the phone. */
+data class FieldState(val field: Field, val saved: Int, val total: Int) {
+    val complete get() = saved == total
+}
+
+/**
+ * @param downloading the id of the field being downloaded, if any.
+ * @param failed true when the last download stopped short.
+ */
+data class FieldsState(val list: List<FieldState> = emptyList(), val downloading: Long? = null, val failed: Boolean = false)
+
 data class UiState(
     val settings: Settings = Settings(),
     val presets: List<Preset> = emptyList(),
+    val fields: FieldsState = FieldsState(),
     val access: LocationAccess = LocationAccess.None,
     val fix: Fix? = null,
     val sensorsMissing: Boolean = false,
@@ -68,10 +93,15 @@ data class UiState(
 fun solve(aim: Aim?, preset: Preset?, settings: Settings, wind: WindState): Solution? {
     if (aim == null || preset == null) return null
     val shot = Shot(
-        preset.bbMassGrams, preset.firedSpeedMps, aim.pitchDeg, aim.headingDeg, preset.hop, settings.muzzleHeightM,
+        preset.bbMassGrams, preset.firedSpeedMps, aim.pitchDeg, aim.headingDeg,
+        preset.calibration?.hop ?: preset.hop, settings.muzzleHeightM,
     )
-    val blowing = wind.report?.wind.takeIf { settings.useWind }
-    return Ballistics(settings.air, settings.dragFactor, blowing).solve(shot)
+    val blowing = when {
+        !settings.useWind -> null
+        settings.windByHand -> settings.handWind
+        else -> wind.report?.wind
+    }
+    return Ballistics(settings.air, preset.calibration?.dragFactor ?: settings.dragFactor, blowing).solve(shot)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -82,11 +112,23 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
     private val presets = MutableStateFlow(store.loadPresets())
     private val access = MutableStateFlow(LocationAccess.of(app))
 
+    private val fields = MutableStateFlow(FieldsState())
+    private var download: Job? = null
+    private var calibrating: Job? = null
+
+    // Kept out of Android's backups, which are dropped whole when they grow too big.
+    private val aerial = Aerial(File(app.noBackupFilesDir, "aerial"), File(app.cacheDir, "aerial"))
+    val maps = Maps(aerial)
+
     init {
         Http.installCache(app)
+        viewModelScope.launch {
+            fields.value = withContext(Dispatchers.IO) {
+                aerial.trim()
+                FieldsState(store.loadFields().map(::stateOf))
+            }
+        }
     }
-
-    val tiles = Tiles()
 
     /** The last report, kept so that leaving the app for a moment does not lose it. */
     private var heldWind: HeldWind? = null
@@ -98,7 +140,7 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
         .flatMapLatest { if (it == LocationAccess.None) flowOf(null) else fixes(app, it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
 
-    private val wind: Flow<WindState> = settings.map { it.useWind }.distinctUntilChanged().flatMapLatest { wanted ->
+    private val wind: Flow<WindState> = settings.map { it.useWind && !it.windByHand }.distinctUntilChanged().flatMapLatest { wanted ->
         if (!wanted) flowOf(WindState())
         else fix.filterNotNull().map { it.place }.distinctUntilChanged(::near).flatMapLatest(::windAt)
     }
@@ -110,16 +152,21 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val state: StateFlow<UiState> = combine(
-        combine(settings, presets, access, ::Triple), fix, aimed, startingEmpty(wind),
-    ) { (settings, presets, access), fix, aimed, wind ->
-        UiState(settings, presets, access, fix, aimed?.missing == true, aimed?.poor == true, aimed?.aim, wind)
+        combine(settings, presets, fields, access) { settings, presets, fields, access ->
+            UiState(settings, presets, fields, access)
+        },
+        fix, aimed, startingEmpty(wind),
+    ) { state, fix, aimed, wind ->
+        state.copy(
+            fix = fix, sensorsMissing = aimed?.missing == true, compassPoor = aimed?.poor == true, aim = aimed?.aim, wind = wind,
+        )
     }
         .conflate()
         .map { it.copy(solution = solve(it.aim, it.preset, it.settings, it.wind)) }
         .flowOn(Dispatchers.Default)
         .stateIn(
             viewModelScope, SharingStarted.WhileSubscribed(1_000),
-            UiState(settings.value, presets.value, access.value),
+            UiState(settings.value, presets.value, access = access.value),
         )
 
     /** Call whenever permissions may have changed. */
@@ -132,15 +179,79 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
         store.save(new)
     }
 
-    /** Adds [preset], or replaces the one with its id. */
-    fun savePreset(preset: Preset) = changePresets { all ->
-        if (all.any { it.id == preset.id }) all.map { if (it.id == preset.id) preset else it } else all + preset
+    /** Adds [preset], or replaces the one with its id, and then brings its calibration up to date. */
+    fun savePreset(preset: Preset) {
+        changePresets { all ->
+            if (all.any { it.id == preset.id }) all.map { if (it.id == preset.id) preset else it } else all + preset
+        }
+        calibrating?.cancel()
+        calibrating = viewModelScope.launch {
+            val fresh = withContext(Dispatchers.Default) { preset.calibrated() }
+            if (fresh != preset) changePresets { all -> all.map { if (it == preset) fresh else it } }
+        }
     }
 
     /** The last one stays, so that there is always something to shoot. */
     fun deletePreset(preset: Preset) = changePresets { all ->
         if (all.size > 1) all.filter { it.id != preset.id } else all
     }
+
+    /** Adds [field] if it is new, and downloads whatever it lacks. One field at a time. */
+    fun saveField(field: Field) {
+        download?.cancel()
+        if (fields.value.list.none { it.field.id == field.id }) {
+            fields.update { it.copy(list = it.list + FieldState(field, 0, field.area.pictures().size)) }
+            store.saveFields(fields.value.list.map { it.field })
+        }
+        fields.update { it.copy(downloading = field.id, failed = false) }
+        download = viewModelScope.launch {
+            val turns = Semaphore(2)
+            // Never throws, so that one missing picture does not stop the rest.
+            val worked = field.area.pictures().map { picture ->
+                async(Dispatchers.IO) {
+                    val done = turns.withPermit { saveWithRetries(picture) }
+                    if (done) refresh(field)
+                    done
+                }
+            }.awaitAll().all { it }
+            refresh(field)
+            fields.update { it.copy(downloading = null, failed = !worked) }
+        }
+    }
+
+    fun stopDownload() {
+        download?.cancel()
+        fields.update { it.copy(downloading = null) }
+    }
+
+    fun deleteField(field: Field) {
+        if (fields.value.downloading == field.id) stopDownload()
+        fields.update { all -> all.copy(list = all.list.filter { it.field.id != field.id }) }
+        val left = fields.value.list.map { it.field }
+        store.saveFields(left)
+        viewModelScope.launch(Dispatchers.IO) { aerial.keepOnly(left) }
+    }
+
+    private suspend fun saveWithRetries(picture: AerialPicture): Boolean {
+        repeat(DOWNLOAD_TRIES) { attempt ->
+            if (attempt > 0) delay(2_000L * attempt)
+            try {
+                aerial.save(picture)
+                return true
+            } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        return false
+    }
+
+    private fun refresh(field: Field) {
+        val now = stateOf(field)
+        fields.update { all -> all.copy(list = all.list.map { if (it.field.id == field.id) now else it }) }
+    }
+
+    private fun stateOf(field: Field) =
+        field.area.pictures().let { FieldState(field, it.count(aerial::isSaved), it.size) }
 
     private fun changePresets(change: (List<Preset>) -> List<Preset>) {
         presets.update(change)
@@ -174,6 +285,7 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
         const val REFRESH_MS = 10 * 60_000L
         const val RETRY_MS = 60_000L
         const val GIVE_UP_MS = 60 * 60_000L
+        const val DOWNLOAD_TRIES = 3
     }
 }
 

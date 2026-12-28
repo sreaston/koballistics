@@ -25,25 +25,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.koballistics.core.Aim
+import dev.koballistics.FieldState
+import dev.koballistics.FieldsState
+import dev.koballistics.UiState
+import dev.koballistics.data.Field
 import dev.koballistics.data.Mount
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
 
 @Composable
 fun SettingsScreen(
-    settings: Settings, presets: List<Preset>, aim: Aim?, actions: Actions, edit: (Preset?) -> Unit, back: () -> Unit,
+    state: UiState, actions: Actions, edit: (Preset?) -> Unit, addField: () -> Unit, showField: (Field) -> Unit, back: () -> Unit,
 ) = Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
 ) {
+    val settings = state.settings
+    val aim = state.aim
     val save = actions.setSettings
     TermButton("Back", back)
     Prompt("nano tinkers.cfg")
     KoboldArt(Kobold.Tinker, Modifier.align(Alignment.CenterHorizontally))
 
     Panel("presets") {
-        presets.forEach { preset ->
+        state.presets.forEach { preset ->
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = "Edit", role = Role.Button) { edit(preset) },
                 verticalAlignment = Alignment.CenterVertically,
@@ -58,9 +63,26 @@ fun SettingsScreen(
         TermButton("Add preset", { edit(null) }, loud = true)
     }
 
+    Panel("fields") {
+        state.fields.list.forEach { FieldRow(it, state.fields, actions, showField) }
+        TermButton("Add field", addField, enabled = state.fields.downloading == null, loud = true)
+        Note("Keeps the aerial map of a field on this phone, for use without a signal. Do it over Wi-Fi beforehand. US only.")
+    }
+
     Panel("wind") {
-        Choices(listOf(false to "Leave out", true to "Include"), settings.useWind) { save(settings.copy(useWind = it)) }
-        Note(
+        val chosen = if (!settings.useWind) WindFrom.Nowhere else if (settings.windByHand) WindFrom.Hand else WindFrom.Nws
+        Choices(WindFrom.entries.map { it to it.label }, chosen) {
+            save(settings.copy(useWind = it != WindFrom.Nowhere, windByHand = it == WindFrom.Hand || it == WindFrom.Nowhere && settings.windByHand))
+        }
+        if (chosen == WindFrom.Hand) key(settings.imperial) {
+            NumberField(
+                "Wind speed (${settings.windUnit})", settings.windSpeed(settings.handWindMps), 0, 0.0..settings.windSpeed(30.0),
+            ) { save(settings.copy(handWindMps = settings.windMps(it))) }
+            NumberField("Coming from (°, where 90 is east)", settings.handWindFromDeg, 0, 0.0..360.0) {
+                save(settings.copy(handWindFromDeg = it))
+            }
+            Note("As you feel it where you stand. This needs no signal.")
+        } else Note(
             "Fetched from the US National Weather Service, for places in the US only. It is measured at the nearest " +
                 "weather station, or forecast when no station has it, so wind at your field may differ.",
         )
@@ -117,8 +139,30 @@ fun SettingsScreen(
                 settings.distance(-430.0)..settings.distance(5000.0),
             ) { save(settings.copy(altitudeM = settings.metres(it))) }
             NumberField("Drag factor", settings.dragFactor, 2, 0.5..2.0) { save(settings.copy(dragFactor = it)) }
-            Note("1.00 is textbook drag on a smooth ball. If BBs land short of the circle, raise it; if they fly past, lower it.")
+            Note("1.00 is textbook drag on a smooth ball. If BBs land short of the circle, raise it; if they fly past, lower it. Calibrated presets use their own.")
         }
+    }
+}
+
+private enum class WindFrom(val label: String) { Nowhere("Leave out"), Nws("NWS"), Hand("By hand") }
+
+@Composable
+private fun FieldRow(state: FieldState, fields: FieldsState, actions: Actions, show: (Field) -> Unit) = Column {
+    val downloading = fields.downloading == state.field.id
+    Text(state.field.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Note(
+        when {
+            state.complete -> "Ready to use without a signal"
+            downloading -> "Downloading: ${state.saved} of ${state.total}"
+            else -> "${state.saved} of ${state.total} pictures" + if (fields.failed) ". The server did not send the rest." else ""
+        },
+        if (state.complete || downloading) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+    )
+    Row {
+        TermButton("Show", { show(state.field) }, description = "Show ${state.field.name}")
+        if (downloading) TermButton("Stop", actions.stopDownload)
+        else if (!state.complete) TermButton("Get the rest", { actions.saveField(state.field) }, enabled = fields.downloading == null)
+        TermButton("Delete", { actions.deleteField(state.field) }, description = "Delete ${state.field.name}")
     }
 }
 

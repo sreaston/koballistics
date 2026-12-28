@@ -10,6 +10,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -17,62 +18,107 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.koballistics.UiState
+import dev.koballistics.data.Field
+import dev.koballistics.data.MapStyle
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
-import dev.koballistics.net.Tiles
+import dev.koballistics.net.Maps
 
 class Actions(
     val allowLocation: () -> Unit = {},
     val setSettings: (Settings) -> Unit = {},
     val savePreset: (Preset) -> Unit = {},
     val deletePreset: (Preset) -> Unit = {},
+    val saveField: (Field) -> Unit = {},
+    val stopDownload: () -> Unit = {},
+    val deleteField: (Field) -> Unit = {},
 )
 
-private enum class Screen { Map, Settings, Preset }
+/** [Frame] is the map again, for choosing a field to download. */
+private enum class Screen { Map, Settings, Preset, Calibrate, Frame }
 
 @Composable
-fun KoballisticsApp(state: UiState, tiles: Tiles, actions: Actions) {
-    var screen by rememberSaveable { mutableStateOf(Screen.Map) }
-    // Where the preset editor was opened from, and which preset is in it: null for a new one.
-    var editorBack by rememberSaveable { mutableStateOf(Screen.Map) }
+fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
+    // The screens passed through to get here, so that Back retraces them.
+    var trail by rememberSaveable { mutableStateOf(listOf(Screen.Map)) }
+    // Which preset is being edited or calibrated: null for a new one.
     var editing by rememberSaveable { mutableStateOf<Long?>(null) }
     val camera = rememberSaveable(saver = MapCamera.Saver) { MapCamera() }
+    val chosen = state.presets.firstOrNull { it.id == editing }
 
-    fun edit(preset: Preset?) {
-        editorBack = screen
+    fun open(screen: Screen, preset: Preset? = null) {
         editing = preset?.id
-        screen = Screen.Preset
+        trail = trail + screen
     }
 
-    BackHandler(screen != Screen.Map) { screen = if (screen == Screen.Preset) editorBack else Screen.Map }
+    fun back() {
+        if (trail.last() == Screen.Frame) camera.follow()
+        trail = trail.dropLast(1)
+    }
+
+    fun useAerial() = actions.setSettings(state.settings.copy(mapStyle = MapStyle.Aerial))
+
+    BackHandler(trail.size > 1) { back() }
 
     CompositionLocalProvider(
         LocalContentColor provides MaterialTheme.colorScheme.onBackground,
         LocalTextStyle provides MaterialTheme.typography.bodyLarge,
     ) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).scanLines().safeDrawingPadding()) {
-            when (screen) {
-                Screen.Map -> MapScreen(state, camera, tiles, actions, { edit(null) }, { screen = Screen.Settings })
+            when (trail.last()) {
+                Screen.Map -> MapScreen(
+                    state, camera, maps, actions,
+                    addPreset = { open(Screen.Preset) },
+                    calibrate = { state.preset?.let { open(Screen.Calibrate, it) } },
+                    openSettings = { open(Screen.Settings) },
+                )
                 Screen.Settings -> SettingsScreen(
-                    state.settings, state.presets, state.aim, actions, ::edit, back = { screen = Screen.Map },
+                    state, actions,
+                    edit = { open(Screen.Preset, it) },
+                    addField = {
+                        useAerial()
+                        camera.startFraming(state.fix?.place)
+                        open(Screen.Frame)
+                    },
+                    showField = {
+                        useAerial()
+                        camera.show(it.area)
+                        trail = listOf(Screen.Map)
+                    },
+                    back = ::back,
+                )
+                Screen.Frame -> FrameScreen(
+                    state, camera, maps,
+                    download = {
+                        actions.saveField(it)
+                        back()
+                    },
+                    cancel = ::back,
                 )
                 Screen.Preset -> {
-                    val original = remember(editing) { state.presets.firstOrNull { it.id == editing } }
+                    val original = remember(editing) { chosen }
                     PresetScreen(
-                        original, state.settings, canDelete = state.presets.size > 1,
+                        // Calibrating may have changed it since.
+                        chosen ?: original, state.settings, canDelete = state.presets.size > 1,
                         save = {
                             actions.savePreset(it)
                             // Added from the map, it is wanted right away.
-                            if (editorBack == Screen.Map) actions.setSettings(state.settings.copy(selectedPreset = it.id))
-                            screen = editorBack
+                            if (trail.dropLast(1).last() == Screen.Map) {
+                                actions.setSettings(state.settings.copy(selectedPreset = it.id))
+                            }
+                            back()
                         },
                         delete = {
                             original?.let(actions.deletePreset)
-                            screen = editorBack
+                            back()
                         },
-                        back = { screen = editorBack },
+                        calibrate = { open(Screen.Calibrate, chosen) },
+                        back = ::back,
                     )
                 }
+                Screen.Calibrate ->
+                    if (chosen == null) LaunchedEffect(Unit) { back() }
+                    else CalibrateScreen(chosen, state.settings, state.aim, actions.savePreset, ::back)
             }
         }
     }

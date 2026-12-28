@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,7 +33,7 @@ private val COMMON_WEIGHTS = listOf(0.20, 0.23, 0.25, 0.28, 0.30, 0.32, 0.36, 0.
 @Composable
 fun PresetScreen(
     original: Preset?, settings: Settings, canDelete: Boolean,
-    save: (Preset) -> Unit, delete: () -> Unit, back: () -> Unit,
+    save: (Preset) -> Unit, delete: () -> Unit, calibrate: () -> Unit, back: () -> Unit,
 ) = Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -48,6 +49,17 @@ fun PresetScreen(
     val grams = gramsText.number()?.takeIf { it in 0.05..2.0 }
     val hop = hopText.number()?.takeIf { it in 0.0..200.0 }
     val ready = name.isNotBlank() && speed != null && grams != null && hop != null
+
+    // Showing a speed rounds it, so keep the exact one unless it was changed.
+    val exactSpeed = original?.speedMps?.takeIf { speedText == settings.velocity(it).fixed(0) } ?: speed?.let(settings::mps)
+    fun edited(): Preset {
+        val base = original ?: Preset(System.currentTimeMillis(), "", 0.0, 0.0)
+        val new = base.copy(
+            name = name.trim(), speedMps = exactSpeed!!, bbMassGrams = grams!!, measuredWithChronoBb = chronoBb, hop = hop!! / 100,
+        )
+        return if (original == null || new.firesLike(original)) new else new.copy(tests = emptyList(), calibration = null)
+    }
+    val dropsTests = ready && !original?.tests.isNullOrEmpty() && edited().tests.isEmpty()
 
     TermButton("Back", back)
     Prompt(if (original == null) "touch new.preset" else "nano ${original.name.lowercase().replace(' ', '-')}.preset")
@@ -71,6 +83,15 @@ fun PresetScreen(
         }
         DecimalField("Grams", gramsText, { gramsText = it }, wrong = grams == null, help = "Enter a weight from 0.05 to 2.00")
     }
+    if (original != null) Panel("calibration") {
+        original.calibration?.let { Text("Lift ${(it.hop * 100).fixed(0)}%, drag factor ${it.dragFactor.fixed(2)}, from ${original.tests.count { t -> t.distanceM != null }} shots") }
+        Note(
+            if (original.calibration == null) "Fire a few shots at different angles to learn how this replica really flies."
+            else "Used in place of the hop-up below. Remove its shots to go back.",
+        )
+        TermButton("Calibrate", calibrate)
+        if (dropsTests) Note("Its shots were fired at another speed or weight, so saving will remove them.", MaterialTheme.colorScheme.error)
+    }
     Panel("hop-up") {
         DecimalField("Lift (%)", hopText, { hopText = it }, wrong = hop == null, help = "Enter a number from 0 to 200")
         Note("At 100 the backspin just holds the BB up as it leaves the barrel, for a flat start. 0 is no hop-up. More than 100 makes it climb.")
@@ -79,16 +100,7 @@ fun PresetScreen(
         if (original != null) TermButton("Delete", delete, enabled = canDelete)
         TermButton(
             "Save",
-            {
-                // Showing a speed rounds it, so keep the exact one unless it was changed.
-                val same = original != null && speedText == settings.velocity(original.speedMps).fixed(0)
-                save(
-                    Preset(
-                        original?.id ?: System.currentTimeMillis(), name.trim(),
-                        if (same) original!!.speedMps else settings.mps(speed!!), grams!!, chronoBb, hop!! / 100,
-                    ),
-                )
-            },
+            { save(edited()) },
             enabled = ready, loud = true,
         )
     }

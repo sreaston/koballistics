@@ -10,7 +10,7 @@ import java.net.URL
 class HttpError(val code: Int) : IOException("HTTP $code")
 
 /** Both OpenStreetMap and the NWS ask apps to say who they are. */
-private const val USER_AGENT = "dev.koballistics/0.1.0 (Android)"
+private const val USER_AGENT = "dev.koballistics/0.2.0 (Android)"
 
 object Http {
     /** Keeps replies on disk for as long as each server allows, so maps are not downloaded twice. */
@@ -21,17 +21,17 @@ object Http {
     }
 
     /** @param staleOk falls back on an expired copy from the cache when there is no signal. */
-    fun get(url: String, staleOk: Boolean = false): ByteArray = try {
-        request(url, null)
+    fun get(url: String, staleOk: Boolean = false, timeoutMs: Int = 15_000): ByteArray = try {
+        request(url, null, timeoutMs)
     } catch (e: IOException) {
         if (!staleOk) throw e
-        request(url, "only-if-cached, max-stale=${365 * 24 * 3600}")
+        request(url, "only-if-cached, max-stale=${365 * 24 * 3600}", timeoutMs)
     }
 
-    private fun request(url: String, cacheControl: String?): ByteArray {
+    private fun request(url: String, cacheControl: String?, timeoutMs: Int): ByteArray {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 10_000
-        connection.readTimeout = 15_000
+        connection.readTimeout = timeoutMs
         connection.setRequestProperty("User-Agent", USER_AGENT)
         cacheControl?.let { connection.setRequestProperty("Cache-Control", it) }
         val code = connection.responseCode
