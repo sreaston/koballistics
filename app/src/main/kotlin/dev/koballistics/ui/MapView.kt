@@ -25,9 +25,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -46,6 +49,7 @@ import dev.koballistics.core.toMap
 import dev.koballistics.core.worldWidthM
 import dev.koballistics.data.Area
 import dev.koballistics.data.MapStyle
+import dev.koballistics.data.Overlay
 import dev.koballistics.net.AerialLayer
 import dev.koballistics.net.Maps
 import dev.koballistics.net.Tile
@@ -116,12 +120,15 @@ class MapCamera(zoom: Double = 18.0, centre: MapPoint? = null) {
  * The map, north up, with the shooter, the line of flight and the circle where the BB should land.
  *
  * @param me null while unknown, when [camera] must have a centre of its own.
+ * @param overlays laid over the map if shown and placed, using [pictures] by their ids.
+ * @param matching draws a cross in the middle, and the spots of [overlays] matched so far.
  * @param framing draws the box that [MapCamera.framed] tells of.
  */
 @Composable
 fun MapView(
     me: LatLon?, aim: Aim?, solution: Solution?, camera: MapCamera, maps: Maps, style: MapStyle, description: String,
-    modifier: Modifier = Modifier, framing: Boolean = false,
+    modifier: Modifier = Modifier, framing: Boolean = false, overlays: List<Overlay> = emptyList(),
+    pictures: Map<Long, ImageBitmap> = emptyMap(), matching: Boolean = false,
 ) {
     val colours = MaterialTheme.colorScheme
     val filter = remember(colours) { mapFilter(colours) }
@@ -195,6 +202,36 @@ fun MapView(
                 val far = onScreen(MapPoint((tile.x + 1) / span, (tile.y + 1) / span))
                 drawTile(layer.tiles, tile, corner, far, layer.filter)
             }
+        }
+
+        for (overlay in overlays) {
+            val image = pictures[overlay.id]
+            val placement = overlay.placement
+            if (image == null || placement == null || !overlay.shown) continue
+            val corner = onScreen(placement.toMap(0.0, 0.0))
+            val right = onScreen(placement.toMap(overlay.width.toDouble(), 0.0)) - corner
+            val down = onScreen(placement.toMap(0.0, overlay.height.toDouble())) - corner
+            withTransform({
+                transform(
+                    Matrix().apply {
+                        this[0, 0] = right.x / image.width
+                        this[0, 1] = right.y / image.width
+                        this[1, 0] = down.x / image.height
+                        this[1, 1] = down.y / image.height
+                        this[3, 0] = corner.x
+                        this[3, 1] = corner.y
+                    },
+                )
+            }) {
+                drawImage(
+                    image, IntOffset.Zero, IntSize(image.width, image.height), alpha = if (overlay.faint) 0.55f else 1f,
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        }
+        if (matching) {
+            overlays.flatMap { it.pins }.forEach { drawPin(onScreen(it.place), colours) }
+            drawCross(colours)
         }
 
         if (framing) {

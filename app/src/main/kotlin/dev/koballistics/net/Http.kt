@@ -10,7 +10,7 @@ import java.net.URL
 class HttpError(val code: Int) : IOException("HTTP $code")
 
 /** Both OpenStreetMap and the NWS ask apps to say who they are. */
-private const val USER_AGENT = "dev.koballistics/0.2.0 (Android)"
+private const val USER_AGENT = "dev.koballistics/0.3.0 (Android)"
 
 object Http {
     /** Keeps replies on disk for as long as each server allows, so maps are not downloaded twice. */

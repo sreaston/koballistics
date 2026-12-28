@@ -34,20 +34,9 @@ fun FieldBar(area: Area?, goTo: (LatLon) -> Unit, download: (Field) -> Unit, can
     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp),
 ) {
     var name by rememberSaveable { mutableStateOf("") }
-    var place by rememberSaveable { mutableStateOf("") }
-    val found = parsePlace(place)
-    val go = { found?.let(goTo) ?: Unit }
 
     Text("Fit your field into the box", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-    OutlinedTextField(
-        place, { place = it }, Modifier.fillMaxWidth(),
-        label = { Text("Go to latitude, longitude") },
-        isError = place.isNotBlank() && found == null,
-        trailingIcon = { TermButton("Go", go, enabled = found != null) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-        keyboardActions = KeyboardActions(onGo = { go() }),
-    )
+    GoTo(goTo)
     OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Field name") }, singleLine = true)
 
     val detailed = area?.tileCount(AerialLayer.ZOOM) ?: 0
@@ -65,6 +54,23 @@ fun FieldBar(area: Area?, goTo: (LatLon) -> Unit, download: (Field) -> Unit, can
             enabled = small && name.isNotBlank(), loud = true,
         )
     }
+}
+
+/** For finding a field from afar. */
+@Composable
+internal fun GoTo(goTo: (LatLon) -> Unit) {
+    var place by rememberSaveable { mutableStateOf("") }
+    val found = parsePlace(place)
+    val go = { found?.let(goTo) ?: Unit }
+    OutlinedTextField(
+        place, { place = it }, Modifier.fillMaxWidth(),
+        label = { Text("Go to latitude, longitude") },
+        isError = place.isNotBlank() && found == null,
+        trailingIcon = { TermButton("Go", go, enabled = found != null) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+        keyboardActions = KeyboardActions(onGo = { go() }),
+    )
 }
 
 /** At two at a time and some ten seconds each. */

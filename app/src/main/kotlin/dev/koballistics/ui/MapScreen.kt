@@ -78,15 +78,9 @@ fun MapScreen(
         } else {
             MapView(
                 fix?.place, state.aim, state.solution, camera, maps, settings.mapStyle, "Map. ${landingText(state)}",
-                Modifier.fillMaxSize(),
+                Modifier.fillMaxSize(), overlays = state.overlays.list, pictures = state.overlays.pictures,
             )
-            val aerial = settings.mapStyle == MapStyle.Aerial
-            TermButton(
-                if (aerial) "Street" else "Aerial",
-                { actions.setSettings(settings.copy(mapStyle = if (aerial) MapStyle.Street else MapStyle.Aerial)) },
-                Modifier.align(Alignment.TopEnd).padding(8.dp).background(MaterialTheme.colorScheme.background),
-                description = if (aerial) "Show the street map" else "Show the aerial map",
-            )
+            MapStyleButton(settings, actions, Modifier.align(Alignment.TopEnd))
             ZoomButtons(camera, Modifier.align(Alignment.CenterEnd)) {
                 if (camera.centre != null) TermButton("Me", camera::follow, it, description = "Follow me")
             }
@@ -114,7 +108,18 @@ fun FrameScreen(state: UiState, camera: MapCamera, maps: Maps, download: (Field)
     }
 
 @Composable
-private fun ZoomButtons(camera: MapCamera, modifier: Modifier, more: @Composable (Modifier) -> Unit = {}) =
+internal fun MapStyleButton(settings: Settings, actions: Actions, modifier: Modifier) {
+    val aerial = settings.mapStyle == MapStyle.Aerial
+    TermButton(
+        if (aerial) "Street" else "Aerial",
+        { actions.setSettings(settings.copy(mapStyle = if (aerial) MapStyle.Street else MapStyle.Aerial)) },
+        modifier.padding(8.dp).background(MaterialTheme.colorScheme.background),
+        description = if (aerial) "Show the street map" else "Show the aerial map",
+    )
+}
+
+@Composable
+internal fun ZoomButtons(camera: MapCamera, modifier: Modifier, more: @Composable (Modifier) -> Unit = {}) =
     Column(modifier.padding(8.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
         val button = Modifier.background(MaterialTheme.colorScheme.background)
         TermButton("+", { camera.zoomBy(0.5) }, button, description = "Zoom in")
@@ -123,7 +128,7 @@ private fun ZoomButtons(camera: MapCamera, modifier: Modifier, more: @Composable
     }
 
 @Composable
-private fun Credit(style: MapStyle, modifier: Modifier) = Text(
+internal fun Credit(style: MapStyle, modifier: Modifier) = Text(
     if (style == MapStyle.Aerial) "USGS, USDA, The National Map" else "© OpenStreetMap contributors",
     modifier.background(MaterialTheme.colorScheme.background).padding(horizontal = 4.dp),
     style = MaterialTheme.typography.labelSmall,

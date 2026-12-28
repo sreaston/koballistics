@@ -107,5 +107,10 @@ class Store(context: Context) {
 
     fun saveFields(fields: List<Field>) = prefs.edit { putString("fields", fields.toJson()) }
 
+    fun loadOverlays(): List<Overlay> =
+        prefs.getString("overlays", null)?.let { runCatching { overlaysFromJson(it) }.getOrNull() }.orEmpty()
+
+    fun saveOverlays(overlays: List<Overlay>) = prefs.edit { putString("overlays", overlays.overlaysToJson()) }
+
     private fun double(name: String, default: Double) = prefs.getString(name, null)?.toDoubleOrNull() ?: default
 }

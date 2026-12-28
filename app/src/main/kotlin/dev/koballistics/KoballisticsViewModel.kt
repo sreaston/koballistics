@@ -2,6 +2,9 @@ package dev.koballistics
 
 import android.app.Application
 import android.hardware.GeomagneticField
+import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.koballistics.core.Aim
@@ -12,6 +15,8 @@ import dev.koballistics.core.Solution
 import dev.koballistics.core.wrapHeading
 import dev.koballistics.data.Field
 import dev.koballistics.data.Mount
+import dev.koballistics.data.Overlay
+import dev.koballistics.data.OverlayPictures
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
 import dev.koballistics.data.Store
@@ -74,10 +79,19 @@ data class FieldState(val field: Field, val saved: Int, val total: Int) {
  */
 data class FieldsState(val list: List<FieldState> = emptyList(), val downloading: Long? = null, val failed: Boolean = false)
 
+/**
+ * @param pictures by the id of their overlay, once loaded.
+ * @param failed true when the last picture chosen could not be read.
+ */
+data class OverlaysState(
+    val list: List<Overlay> = emptyList(), val pictures: Map<Long, ImageBitmap> = emptyMap(), val failed: Boolean = false,
+)
+
 data class UiState(
     val settings: Settings = Settings(),
     val presets: List<Preset> = emptyList(),
     val fields: FieldsState = FieldsState(),
+    val overlays: OverlaysState = OverlaysState(),
     val access: LocationAccess = LocationAccess.None,
     val fix: Fix? = null,
     val sensorsMissing: Boolean = false,
@@ -113,15 +127,18 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
     private val access = MutableStateFlow(LocationAccess.of(app))
 
     private val fields = MutableStateFlow(FieldsState())
+    private val overlays = MutableStateFlow(OverlaysState(store.loadOverlays()))
     private var download: Job? = null
     private var calibrating: Job? = null
 
     // Kept out of Android's backups, which are dropped whole when they grow too big.
     private val aerial = Aerial(File(app.noBackupFilesDir, "aerial"), File(app.cacheDir, "aerial"))
     val maps = Maps(aerial)
+    private val overlayPictures = OverlayPictures(File(app.noBackupFilesDir, "overlays"))
 
     init {
         Http.installCache(app)
+        overlays.value.list.filter { it.shown }.forEach { loadPicture(it.id) }
         viewModelScope.launch {
             fields.value = withContext(Dispatchers.IO) {
                 aerial.trim()
@@ -152,8 +169,8 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     val state: StateFlow<UiState> = combine(
-        combine(settings, presets, fields, access) { settings, presets, fields, access ->
-            UiState(settings, presets, fields, access)
+        combine(settings, presets, fields, overlays, access) { settings, presets, fields, overlays, access ->
+            UiState(settings, presets, fields, overlays, access)
         },
         fix, aimed, startingEmpty(wind),
     ) { state, fix, aimed, wind ->
@@ -230,6 +247,45 @@ class KoballisticsViewModel(app: Application) : AndroidViewModel(app) {
         val left = fields.value.list.map { it.field }
         store.saveFields(left)
         viewModelScope.launch(Dispatchers.IO) { aerial.keepOnly(left) }
+    }
+
+    /** Takes a copy of the picture at [uri], still to be placed on the map. */
+    fun importOverlay(uri: Uri) {
+        overlays.update { it.copy(failed = false) }
+        viewModelScope.launch {
+            try {
+                val new = withContext(Dispatchers.IO) {
+                    overlayPictures.import(getApplication<Application>().contentResolver, uri, System.currentTimeMillis())
+                }
+                changeOverlays { it + new }
+                loadPicture(new.id)
+            } catch (_: IOException) {
+                overlays.update { it.copy(failed = true) }
+            } catch (_: SecurityException) {
+                overlays.update { it.copy(failed = true) }
+            }
+        }
+    }
+
+    fun saveOverlay(overlay: Overlay) = changeOverlays { all -> all.map { if (it.id == overlay.id) overlay else it } }
+
+    fun deleteOverlay(overlay: Overlay) {
+        changeOverlays { all -> all.filter { it.id != overlay.id } }
+        overlays.update { it.copy(pictures = it.pictures - overlay.id) }
+        viewModelScope.launch(Dispatchers.IO) { overlayPictures.delete(overlay.id) }
+    }
+
+    fun loadPicture(id: Long) {
+        if (id in overlays.value.pictures) return
+        viewModelScope.launch {
+            val picture = withContext(Dispatchers.IO) { overlayPictures.load(id)?.asImageBitmap() } ?: return@launch
+            overlays.update { all -> if (all.list.any { it.id == id }) all.copy(pictures = all.pictures + (id to picture)) else all }
+        }
+    }
+
+    private fun changeOverlays(change: (List<Overlay>) -> List<Overlay>) {
+        overlays.update { it.copy(list = change(it.list)) }
+        store.saveOverlays(overlays.value.list)
     }
 
     private suspend fun saveWithRetries(picture: AerialPicture): Boolean {
