@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.IntSize
 import androidx.test.core.app.ApplicationProvider
@@ -39,6 +41,7 @@ import dev.koballistics.data.Area
 import dev.koballistics.data.Field
 import dev.koballistics.data.MapStyle
 import dev.koballistics.data.Mount
+import dev.koballistics.data.Overlay
 import dev.koballistics.data.Preset
 import dev.koballistics.data.STARTER_PRESETS
 import dev.koballistics.data.Settings
@@ -92,6 +95,8 @@ class AppTest {
         },
         saveField = { f -> state = state.copy(fields = FieldsState(listOf(FieldState(f, 3, 14)), downloading = f.id)) },
         deleteField = { state = state.copy(fields = FieldsState()) },
+        saveOverlay = { o -> state = state.copy(overlays = state.overlays.copy(list = state.overlays.list.map { if (it.id == o.id) o else it })) },
+        deleteOverlay = { state = state.copy(overlays = OverlaysState()) },
         deletePreset = { p -> state = solved(state.copy(presets = state.presets - p)) },
     )
 
@@ -120,12 +125,15 @@ class AppTest {
 
     /** Pictures land in app/build/screens for looking over by eye. */
     private fun picture(name: String) {
-        compose.waitForIdle()
-        val view = (compose.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
-        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(bitmap))
+        val bitmap = drawn()
         val file = File("build/screens/$name.png").apply { parentFile!!.mkdirs() }
         file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun drawn(): Bitmap {
+        compose.waitForIdle()
+        val view = (compose.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        return Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
     }
 
     private fun waitForTiles(tiles: Tiles) = compose.waitUntil(10_000) {
@@ -290,6 +298,56 @@ class AppTest {
         compose.onNodeWithContentDescription("Settings").performClick()
         compose.onNodeWithContentDescription("Delete Mossy Hollow").performScrollTo().performClick()
         assertTrue(state.fields.list.isEmpty())
+    }
+
+    @Test fun `a picture is matched to the map and drawn over it`() {
+        val drawn = Bitmap.createBitmap(1200, 1000, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        val overlay = Overlay(5, "Mossy Hollow", 1200, 1000)
+        state = state.copy(overlays = OverlaysState(listOf(overlay), mapOf(5L to drawn.asImageBitmap())))
+        show()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("Not on the map yet").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Place Mossy Hollow").performScrollTo().performClick()
+
+        // The middle of the picture on the middle of the map.
+        compose.onNodeWithContentDescription("Match").performClick()
+        val first = state.overlays.list.single().pins.single()
+        assertEquals(600.0, first.x, 0.01)
+        assertEquals(500.0, first.y, 0.01)
+        // Without moving, a second match is no use.
+        compose.onNodeWithContentDescription("Match").performClick()
+        compose.onNodeWithText("Those are the same spot", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Undo the last match").performClick()
+
+        // Drag both the same way: the picture lies upright.
+        fun drag(on: String) = compose.onNodeWithContentDescription(on).performTouchInput {
+            swipe(Offset(centerX + 100, centerY + 50), Offset(centerX - 100, centerY + 50), 500)
+        }
+        drag("Picture to match"); drag("Map to match")
+        compose.onNodeWithContentDescription("Match").performClick()
+        val pins = state.overlays.list.single().pins
+        assertTrue(pins[1].x > first.x + 50)
+        assertEquals(first.y, pins[1].y, 1.0)
+        assertTrue(pins[1].place.x > pins[0].place.x)
+        compose.onNodeWithText("Placed.", substring = true).assertIsDisplayed()
+        picture("place")
+
+        compose.onNodeWithContentDescription("Done").performClick()
+        compose.onNodeWithContentDescription("Go to Mossy Hollow").performScrollTo().performClick()
+        assertEquals("solid", Color.MAGENTA, pixelOfMap())
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("Hidden").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+        assertTrue("hidden", pixelOfMap() != Color.MAGENTA)
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithContentDescription("Delete Mossy Hollow").performScrollTo().performClick()
+        assertTrue(state.overlays.list.isEmpty())
+    }
+
+    /** From a little left of the middle, clear of the shooter and the buttons. */
+    private fun pixelOfMap(): Int {
+        val bitmap = drawn()
+        return bitmap.getPixel(bitmap.width / 2 - 60, bitmap.height / 2)
     }
 
     @Test fun `wind can be set by hand`() {

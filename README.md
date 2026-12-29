@@ -44,6 +44,16 @@ The shots do not replace the flight model below. They set its hop-up lift and dr
 wind, height and weather, and still works at angles that were never tried. Changing a preset's speed or BB
 weight removes its calibration, which no longer applies.
 
+## Laying your own map over it
+
+A game map with names on it, or a newer photograph, can be laid over the street or aerial map. In Settings,
+**overlays**, **Add picture**, then **Place**. The picture is above and the map below, each with a cross. Put the
+same spot under both crosses, such as the corner of a building, and press **Match**. Do that again with a spot far
+from the first. A third or fourth match makes it surer, and shows how well they agree.
+
+The picture may be turned any way and be any size, but has to be to scale and seen from straight above. It is
+copied into the app, so it needs no signal and stays on the phone.
+
 ## Using it without a signal
 
 A phone with no SIM works, given GPS and a compass. Beforehand, over Wi-Fi, open Settings, **fields**, **Add
@@ -92,7 +102,7 @@ Needs JDK 17 or newer and the Android SDK (platform 36).
 
 | Path | Contents |
 |---|---|
-| `core/` | Flight, calibration, map and compass arithmetic: plain Kotlin, no Android |
+| `core/` | Flight, calibration, overlay placement, map and compass arithmetic: plain Kotlin, no Android |
 | `app/` | Sensors, location, weather, map and screens |
 
 App tests save pictures of the screens to `app/build/screens/`.

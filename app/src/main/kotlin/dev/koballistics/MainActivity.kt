@@ -32,6 +32,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickPicture = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.importOverlay(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Nobody can keep tapping a phone that is strapped to a replica.
@@ -48,6 +52,10 @@ class MainActivity : ComponentActivity() {
             saveField = model::saveField,
             stopDownload = model::stopDownload,
             deleteField = model::deleteField,
+            pickOverlay = { pickPicture.launch(arrayOf("image/*")) },
+            saveOverlay = model::saveOverlay,
+            loadPicture = model::loadPicture,
+            deleteOverlay = model::deleteOverlay,
         )
         setContent {
             val state by model.state.collectAsStateWithLifecycle()

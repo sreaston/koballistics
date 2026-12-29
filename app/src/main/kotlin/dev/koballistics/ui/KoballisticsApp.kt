@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import dev.koballistics.UiState
 import dev.koballistics.data.Field
 import dev.koballistics.data.MapStyle
+import dev.koballistics.data.Overlay
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
 import dev.koballistics.net.Maps
@@ -32,10 +33,14 @@ class Actions(
     val saveField: (Field) -> Unit = {},
     val stopDownload: () -> Unit = {},
     val deleteField: (Field) -> Unit = {},
+    val pickOverlay: () -> Unit = {},
+    val saveOverlay: (Overlay) -> Unit = {},
+    val loadPicture: (overlay: Long) -> Unit = {},
+    val deleteOverlay: (Overlay) -> Unit = {},
 )
 
-/** [Frame] is the map again, for choosing a field to download. */
-private enum class Screen { Map, Settings, Preset, Calibrate, Frame }
+/** [Frame] is the map again, for choosing a field to download. [Place] is for laying an overlay on the map. */
+private enum class Screen { Map, Settings, Preset, Calibrate, Frame, Place }
 
 @Composable
 fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
@@ -43,6 +48,7 @@ fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
     var trail by rememberSaveable { mutableStateOf(listOf(Screen.Map)) }
     // Which preset is being edited or calibrated: null for a new one.
     var editing by rememberSaveable { mutableStateOf<Long?>(null) }
+    var placing by rememberSaveable { mutableStateOf<Long?>(null) }
     val camera = rememberSaveable(saver = MapCamera.Saver) { MapCamera() }
     val chosen = state.presets.firstOrNull { it.id == editing }
 
@@ -52,7 +58,7 @@ fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
     }
 
     fun back() {
-        if (trail.last() == Screen.Frame) camera.follow()
+        if (trail.last() == Screen.Frame || trail.last() == Screen.Place) camera.follow()
         trail = trail.dropLast(1)
     }
 
@@ -80,6 +86,21 @@ fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
                         camera.startFraming(state.fix?.place)
                         open(Screen.Frame)
                     },
+                    placeOverlay = {
+                        actions.loadPicture(it.id)
+                        placing = it.id
+                        // Wherever it is likeliest to belong.
+                        val area = it.area ?: state.fields.list.lastOrNull()?.field?.area
+                        val pin = it.pins.lastOrNull()
+                        if (area != null) camera.show(area)
+                        else if (pin != null) camera.lookAt(pin.place, 18.0)
+                        else camera.startFraming(state.fix?.place)
+                        open(Screen.Place)
+                    },
+                    showOverlay = {
+                        it.area?.let(camera::show)
+                        trail = listOf(Screen.Map)
+                    },
                     showField = {
                         useAerial()
                         camera.show(it.area)
@@ -95,6 +116,11 @@ fun KoballisticsApp(state: UiState, maps: Maps, actions: Actions) {
                     },
                     cancel = ::back,
                 )
+                Screen.Place -> {
+                    val overlay = state.overlays.list.firstOrNull { it.id == placing }
+                    if (overlay == null) LaunchedEffect(Unit) { back() }
+                    else PlaceScreen(state, overlay, state.overlays.pictures[overlay.id], camera, maps, actions, ::back)
+                }
                 Screen.Preset -> {
                     val original = remember(editing) { chosen }
                     PresetScreen(

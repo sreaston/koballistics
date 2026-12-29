@@ -30,12 +30,14 @@ import dev.koballistics.FieldsState
 import dev.koballistics.UiState
 import dev.koballistics.data.Field
 import dev.koballistics.data.Mount
+import dev.koballistics.data.Overlay
 import dev.koballistics.data.Preset
 import dev.koballistics.data.Settings
 
 @Composable
 fun SettingsScreen(
-    state: UiState, actions: Actions, edit: (Preset?) -> Unit, addField: () -> Unit, showField: (Field) -> Unit, back: () -> Unit,
+    state: UiState, actions: Actions, edit: (Preset?) -> Unit, addField: () -> Unit, showField: (Field) -> Unit,
+    placeOverlay: (Overlay) -> Unit, showOverlay: (Overlay) -> Unit, back: () -> Unit,
 ) = Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -67,6 +69,13 @@ fun SettingsScreen(
         state.fields.list.forEach { FieldRow(it, state.fields, actions, showField) }
         TermButton("Add field", addField, enabled = state.fields.downloading == null, loud = true)
         Note("Keeps the aerial map of a field on this phone, for use without a signal. Do it over Wi-Fi beforehand. US only.")
+    }
+
+    Panel("overlays") {
+        state.overlays.list.forEach { OverlayRow(it, actions, placeOverlay, showOverlay) }
+        if (state.overlays.failed) Note("That picture could not be read. Try saving it as a JPEG or PNG.", MaterialTheme.colorScheme.error)
+        TermButton("Add picture", actions.pickOverlay, loud = true)
+        Note("Lays your own map of a field over this one, such as a game map with names on it. It should be drawn to scale, looking straight down.")
     }
 
     Panel("wind") {
@@ -141,6 +150,30 @@ fun SettingsScreen(
             NumberField("Drag factor", settings.dragFactor, 2, 0.5..2.0) { save(settings.copy(dragFactor = it)) }
             Note("1.00 is textbook drag on a smooth ball. If BBs land short of the circle, raise it; if they fly past, lower it. Calibrated presets use their own.")
         }
+    }
+}
+
+@Composable
+private fun OverlayRow(overlay: Overlay, actions: Actions, place: (Overlay) -> Unit, goTo: (Overlay) -> Unit) = Column {
+    val placed = overlay.placement != null
+    Text(overlay.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (!placed) Note("Not on the map yet", MaterialTheme.colorScheme.error)
+    if (placed) Choices(Look.entries.map { it to it.name }, Look.of(overlay)) {
+        if (it != Look.Hidden) actions.loadPicture(overlay.id)
+        actions.saveOverlay(overlay.copy(shown = it != Look.Hidden, faint = it == Look.Faint))
+    }
+    Row {
+        TermButton(if (placed) "Adjust" else "Place", { place(overlay) }, loud = !placed, description = "Place ${overlay.name}")
+        if (placed) TermButton("Go there", { goTo(overlay) }, description = "Go to ${overlay.name}")
+        TermButton("Delete", { actions.deleteOverlay(overlay) }, description = "Delete ${overlay.name}")
+    }
+}
+
+private enum class Look {
+    Hidden, Faint, Solid;
+
+    companion object {
+        fun of(overlay: Overlay) = if (!overlay.shown) Hidden else if (overlay.faint) Faint else Solid
     }
 }
 

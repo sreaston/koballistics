@@ -15,8 +15,8 @@ android {
         applicationId = "dev.koballistics"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     // Shared so that a build from any machine can update an installed one. It protects nothing:
@@ -30,7 +30,10 @@ android {
 
     buildFeatures { compose = true }
 
-    testOptions { unitTests.isIncludeAndroidResources = true }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { it.maxParallelForks = 2 }
+    }
 }
 
 // The activity that Compose tests run in is only in debug builds, and release has the same code.
